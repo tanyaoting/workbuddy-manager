@@ -1,0 +1,66 @@
+# 让本 fork 跟随上游 ithtelab/workbuddy-manager 的 main。
+#
+# 为什么是定时而不是事件：上游 push 不会向 fork 投递任何事件，Actions 的
+# push 只对「推进本仓库」生效，所以只能用 schedule 轮询。5 分钟是 Actions
+# 定时的最小间隔；官方说明高负载时（整点前后尤甚）会被排队，队列足够长时
+# 部分运行会被丢弃，实际延迟常在几分钟量级。
+#
+# 为什么用 git merge 而不是 gh repo sync：本文件让本仓库 main 领先上游一个
+# commit，快进已不可能；--force 硬重置会把本文件一起冲掉。merge 则每次都
+# 保留本文件的提交，代价是 main 上会出现合并提交。
+#
+# 为什么建议配 SYNC_TOKEN：上游经常改 .github/workflows/*，内置 GITHUB_TOKEN
+# 没有 workflows 权限，合并结果一旦包含这些文件就会被拒收（报错形如
+# refusing to allow ... without `workflows` permission）。另外用 GITHUB_TOKEN
+# 推出去的提交不会触发 build-image / web-tests（GitHub 防递归的既定行为），
+# 用 PAT 推才会照常联动下游工作流。
+# [agent 2026-12-10] 新增本工作流
+name: Sync Fork
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# 上一轮没跑完就排队，不互相打断：两轮同时 merge 同一分支没有意义。
+concurrency:
+  group: sync-fork
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: ithtelab/workbuddy-manager
+  BRANCH: main
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          # 没配 SYNC_TOKEN 时退回内置 token：能同步普通改动，但同步不了
+          # workflow 文件的改动，也不会触发下游工作流。
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Merge upstream into fork
+        run: |
+          git config user.name  'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          git fetch --no-tags "https://github.com/${UPSTREAM}.git" \
+            "+refs/heads/${BRANCH}:refs/remotes/upstream/${BRANCH}"
+
+          if git merge-base --is-ancestor "refs/remotes/upstream/${BRANCH}" HEAD; then
+            echo "上游没有新提交，跳过"
+            exit 0
+          fi
+
+          echo "上游新增提交："
+          git log --oneline "HEAD..refs/remotes/upstream/${BRANCH}"
+
+          git merge --no-edit "refs/remotes/upstream/${BRANCH}"
+          git push origin "HEAD:${BRANCH}"
