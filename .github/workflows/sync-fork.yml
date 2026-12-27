@@ -9,12 +9,26 @@
 # commit，快进已不可能；--force 硬重置会把本文件一起冲掉。merge 则每次都
 # 保留本文件的提交，代价是 main 上会出现合并提交。
 #
-# 为什么建议配 SYNC_TOKEN：上游经常改 .github/workflows/*，内置 GITHUB_TOKEN
+# 为什么用 deploy key 推送：上游经常改 .github/workflows/*，内置 GITHUB_TOKEN
 # 没有 workflows 权限，合并结果一旦包含这些文件就会被拒收（报错形如
-# refusing to allow ... without `workflows` permission）。另外用 GITHUB_TOKEN
-# 推出去的提交不会触发 build-image / web-tests（GitHub 防递归的既定行为），
-# 用 PAT 推才会照常联动下游工作流。
+# refusing to allow ... without `workflows` permission）。deploy key 推这些
+# 文件不受此限（2026-12-27 实测），并且可以用 API 直接建，不需要谁去网页上
+# 签发 PAT；只对这一个仓库有写权限，不像 PAT 那样带着账号下全部仓库的权限；
+# 不绑定任何人的登录态，也不过期。私钥只存在 secret SYNC_DEPLOY_KEY 里。
+# 另外 GITHUB_TOKEN 推出去的提交不会触发 build-image / web-tests（GitHub
+# 防递归的既定行为）；deploy key 不是 GITHUB_TOKEN，推完应会联动下游工作流。
+#
+# deploy key 丢失或需要轮换时这样重建（旧的记得删，否则会越积越多）：
+#   K=$(mktemp -d)
+#   ssh-keygen -t ed25519 -C 'sync-fork workflow' -f "$K/id_ed25519" -N ''
+#   gh api -X POST repos/tanyaoting/workbuddy-manager/keys \
+#     -f title='sync-fork workflow' -f key="$(cat "$K/id_ed25519.pub")" -F read_only=false
+#   gh secret set SYNC_DEPLOY_KEY --repo tanyaoting/workbuddy-manager < "$K/id_ed25519"
+#   rm -rf "$K"
+#   gh api repos/tanyaoting/workbuddy-manager/keys   # 查旧 key 的 id
+#   gh api -X DELETE repos/tanyaoting/workbuddy-manager/keys/<id>
 # [agent 2026-12-10] 新增本工作流
+# [agent 2026-12-27] 推送凭据由 SYNC_TOKEN 换成 deploy key
 name: Sync Fork
 
 on:
@@ -42,9 +56,53 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          # 没配 SYNC_TOKEN 时退回内置 token：能同步普通改动，但同步不了
-          # workflow 文件的改动，也不会触发下游工作流。
-          token: ${{ secrets.SYNC_TOKEN || github.token }}
+          # 检出用默认的内置 token 就够（公开仓库），但别把凭据留在
+          # .git/config 里：推送走下面的 deploy key。
+          persist-credentials: false
+
+      - name: Install deploy key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_DEPLOY_KEY: ${{ secrets.SYNC_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SYNC_DEPLOY_KEY}" ]; then
+            echo "::error::缺少 secret SYNC_DEPLOY_KEY，重建步骤见本文件头部注释"
+            exit 1
+          fi
+
+          # 一律写绝对路径并用 -F 指定配置：ssh 展开 ~ 取的是 passwd 里的家目录，
+          # 不看 $HOME，两者不一致时会悄悄用上别的 key。
+          SSH_DIR="${HOME}/.ssh"
+          mkdir -p "${SSH_DIR}"
+          chmod 700 "${SSH_DIR}"
+          printf '%s\n' "${SYNC_DEPLOY_KEY}" > "${SSH_DIR}/id_ed25519"
+          chmod 600 "${SSH_DIR}/id_ed25519"
+          {
+            echo "Host github.com"
+            echo "    IdentityFile ${SSH_DIR}/id_ed25519"
+            echo "    IdentitiesOnly yes"
+            echo "    User git"
+            echo "    UserKnownHostsFile ${SSH_DIR}/known_hosts"
+          } > "${SSH_DIR}/config"
+          chmod 600 "${SSH_DIR}/config"
+
+          # GitHub 公布的主机公钥。API 返回的每行不带主机名，补上 ssh 才认得；
+          # 不用 ssh-keyscan，避免首次连接时的盲信。
+          gh api meta --jq '.ssh_keys[]' | sed 's/^/github.com /' >> "${SSH_DIR}/known_hosts"
+          chmod 644 "${SSH_DIR}/known_hosts"
+
+          git remote set-url origin "git@github.com:${GITHUB_REPOSITORY}.git"
+          git config core.sshCommand "ssh -F ${SSH_DIR}/config"
+
+          # ssh -T 没有可开的 shell，认证成功也固定以 1 退出，所以只看问候语。
+          greeting="$(ssh -F "${SSH_DIR}/config" -o BatchMode=yes -T git@github.com 2>&1 || true)"
+          echo "${greeting}"
+          case "${greeting}" in
+            *"successfully authenticated"*) ;;
+            *) echo "::error::deploy key 认证失败，检查 SYNC_DEPLOY_KEY 和仓库的 Deploy keys"; exit 1 ;;
+          esac
 
       - name: Merge upstream into fork
         run: |
