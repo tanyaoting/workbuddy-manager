@@ -15,8 +15,10 @@
 # 文件不受此限（2026-12-27 实测），并且可以用 API 直接建，不需要谁去网页上
 # 签发 PAT；只对这一个仓库有写权限，不像 PAT 那样带着账号下全部仓库的权限；
 # 不绑定任何人的登录态，也不过期。私钥只存在 secret SYNC_DEPLOY_KEY 里。
-# 另外 GITHUB_TOKEN 推出去的提交不会触发 build-image / web-tests（GitHub
-# 防递归的既定行为）；deploy key 不是 GITHUB_TOKEN，推完应会联动下游工作流。
+# 另外：本 fork 只做备份，测试、镜像和发布都由上游负责，build-image /
+# web-tests / release / publish-images 已在 Actions 设置里手动停用
+# （gh workflow list --all 可见，gh workflow enable <文件> 可恢复），
+# 同步推送不会把它们带起来。
 #
 # deploy key 丢失或需要轮换时这样重建（旧的记得删，否则会越积越多）：
 #   K=$(mktemp -d)
@@ -29,6 +31,7 @@
 #   gh api -X DELETE repos/tanyaoting/workbuddy-manager/keys/<id>
 # [agent 2026-12-10] 新增本工作流
 # [agent 2026-12-27] 推送凭据由 SYNC_TOKEN 换成 deploy key
+# [agent 2026-12-27] 停用上游 CI（本 fork 只做备份）
 name: Sync Fork
 
 on:
