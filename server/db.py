@@ -513,6 +513,7 @@ CREATE TABLE IF NOT EXISTS upstreams (
   -- 仅同址独立目录分组使用。运行状态只由调度器维护，不随分组配置对外返回。
   local_single_account INTEGER NOT NULL DEFAULT 0,
   local_pin_state TEXT NOT NULL DEFAULT '{}',
+  local_expiring_first INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -943,6 +944,7 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('upstreams', 'container', "TEXT NOT NULL DEFAULT ''"),
     ('upstreams', 'local_single_account', 'INTEGER NOT NULL DEFAULT 0'),
     ('upstreams', 'local_pin_state', "TEXT NOT NULL DEFAULT '{}'"),
+    ('upstreams', 'local_expiring_first', 'INTEGER NOT NULL DEFAULT 0'),
     # 积分额度与已用量（issue #27）。存量密钥为 0/0 = **不限积分**，行为不变。
     #
     # 为什么要在 token 之外单独记一笔：两者**不成比例** —— 同样 1M token，
@@ -1980,7 +1982,8 @@ def reserve_video_task(*, reservation_id: str, key_id: int, max_pending: int,
 
 def attach_video_task(*, reservation_id: str, key_id: int, task_id: str,
                       task_status: str, ts: int, status: int, latency: int,
-                      error: str | None = None, account: str | None = None) -> str:
+                      error: str | None = None, account: str | None = None,
+                      account_expected: bool = True) -> str:
     """把占槽绑定到上游 task_id，返回 attached / duplicate / expired。
 
     这里只创建 pending 逻辑记录；终态与用量仍由 settle_video_request_log 唯一
@@ -2021,7 +2024,7 @@ def attach_video_task(*, reservation_id: str, key_id: int, task_id: str,
                 'realm': realm_of_model(slot['mapped_model'] or slot['model']),
                 'status': int(status), 'latency_ms': int(latency),
                 'ua': slot['ua'], 'error': error, 'account': account,
-                'account_expected': 1, 'protocol': 'video', 'task_id': tid,
+                'account_expected': int(account_expected), 'protocol': 'video', 'task_id': tid,
                 'task_status': task_status, 'settled': 0,
                 'reservation_id': rid, 'video_upstream_id': slot['upstream_id'],
             })

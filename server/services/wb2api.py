@@ -405,7 +405,9 @@ def _session_dead_cached(auth_dir: str | Path | None = None) -> set[str]:
             dead = session_dead_uids(auth_dir)
         except Exception:  # noqa: BLE001
             dead = set()
-        _SESSION_DEAD_CACHE.update(at=now, scope=scope, set=dead)
+        # 空集仍可缓存。另一进程完成续期时不会触发本进程的失效通知，
+        # 有告警时下次合并须重新核验对应账号的当前凭证。
+        _SESSION_DEAD_CACHE.update(at=0.0 if dead else now, scope=scope, set=dead)
         return dead
     return _SESSION_DEAD_CACHE['set']  # type: ignore[return-value]
 
@@ -417,6 +419,18 @@ def invalidate_session_dead_cache() -> None:
     刷新 Token 成功却还看到「需重登」（issue #546）。
     """
     _SESSION_DEAD_CACHE.update({'at': 0.0, 'set': set()})
+
+
+def account_revision(path: Path) -> str:
+    """只比较本次文件的元数据，避免将凭证摘要或实际文件位置交给浏览器。"""
+    try:
+        stat = path.lstat()
+    except OSError:
+        return ''
+    if not S_ISREG(stat.st_mode):
+        return ''
+    identity = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+    return hashlib.blake2s(str(identity).encode('ascii'), digest_size=12).hexdigest()
 
 
 def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
@@ -440,6 +454,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
     files += sorted(base.glob('workbuddy*.json.disabled'))
     for path in files:
         try:
+            revision = account_revision(path)
             raw = _read_account_json(path)
         except Exception:
             continue
@@ -488,6 +503,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
         out.append(
             {
                 'file': path.name,
+                'account_revision': revision,
                 'proxy': str(raw.get('proxy') or ''),
                 # 会话名：旧版线路地址里的 `{account}` 靠它认出口 IP（界面不展示）。
                 # 旧的 proxy_pool（一个账号挂多条线路）已废弃，不再透传。
@@ -546,7 +562,8 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
 
 
 def merge_pool_status(accounts: list[dict], status: dict,
-                      auth_dir: str | Path | None = None) -> list[dict]:
+                      auth_dir: str | Path | None = None, *,
+                      session_dead: set[str] | None = None) -> list[dict]:
     """把 /status 的运行时状态合并进账号列表（含积分余额）。
 
     credits：账号当前可花费积分余额，由上游聚合所有套餐的
@@ -564,19 +581,49 @@ def merge_pool_status(accounts: list[dict], status: dict,
     `invalid_reason` 用于我们已经能确定「上游不会加载它」的情形，把原因写出来，
     而不是让用户自己去猜文件哪里不对。
     """
-    pool: dict[str, dict] = {}
-    for item in (status or {}).get('accounts') or []:
-        if isinstance(item, dict) and item.get('uid'):
-            pool[str(item['uid'])] = item
-
-    from .credits import billing_restricted, session_scope
-    dead = _session_dead_cached(auth_dir)
-    owner = session_scope(auth_dir)
-    inactive_auth = (status or {}).get('inactive_auth')
+    pool: dict[str, dict[str, dict]] = {}
     ambiguous = (status or {}).get('ambiguous_uids')
     conflicts = {uid for uid in ambiguous if isinstance(uid, str)} if isinstance(ambiguous, list) else set()
+    for item in (status or {}).get('accounts') or []:
+        if isinstance(item, dict) and item.get('uid'):
+            uid = str(item['uid'])
+            realm = str(item.get('realm') or '').strip()
+            versions = pool.setdefault(uid, {})
+            if realm in versions:
+                conflicts.add(uid)
+            versions[realm] = item
+
+    # 有些旧网关只给 UID。目录里有多个版本或企业时，不应把这条状态分给所有人。
+    owners: dict[str, set[tuple[str, str]]] = {}
+    for row in accounts:
+        owners.setdefault(row['uid'], set()).add((
+            row.get('realm') or 'cn', str(row.get('enterprise_id') or '')))
+
+    from .credits import billing_restricted, session_scope
+    # 要实际发送请求的批次可传刚核对过凭证代次的记录，不复用列表展示的短缓存。
+    dead = _session_dead_cached(auth_dir) if session_dead is None else session_dead
+    owner = session_scope(auth_dir)
+    inactive_auth = (status or {}).get('inactive_auth')
     for a in accounts:
-        p = pool.get(a['uid'])
+        uid = a['uid']
+        versions = pool.get(uid, {})
+        p = versions.get(a.get('realm') or 'cn')
+        if not p and len(versions) == 1 and len(owners[uid]) == 1:
+            p = versions.get('')
+        if (uid in conflicts or (versions and not p)
+                or (p and 'enterprise_id' in p
+                    and str(p.get('enterprise_id') or '') != str(a.get('enterprise_id') or ''))):
+            a.update(in_pool=False, needs_relogin=False, checkin_supported=False, credits=None,
+                     invalid_reason_code='ambiguous_identity',
+                     invalid_reason='同一账号的版本、企业或启停文件冲突，请核对分组内的重复文件')
+            for field in ('auth_status', 'manual_disabled', 'disabled', 'disabled_reason', 'cooling',
+                          'cool_reason', 'cool_remaining_sec', 'refresh_risk', 'active_credit_reserve'):
+                a.pop(field, None)
+            continue
+        if (p and 'refresh_succeeded_at' in p and 'refresh_succeeded_at' in a
+                and p['refresh_succeeded_at'] != a['refresh_succeeded_at']):
+            # 网关仍在热加载，暂时不能把上一次登录的拒绝或余额归给新凭证。
+            p = None
         a['in_pool'] = p is not None
         # 面板先读本地文件，上游重启后可能才读到新的开关。任一端尚未放行时都不能
         # 使用该凭证。这里不改停用、冷却或登录失败记录，恢复时重新合并。
@@ -604,7 +651,7 @@ def merge_pool_status(accounts: list[dict], status: dict,
         if a.get('needs_relogin') and a.get('invalid_reason') == _RELOGIN_REASON:
             a['invalid_reason'] = ''
         a.pop('auth_status', None)
-        inactive = (inactive_auth.get(a['uid']) if not p and a.get('disabled_by_panel')
+        inactive = (inactive_auth.get(a['uid']) if not versions and a.get('disabled_by_panel')
                     and isinstance(inactive_auth, dict) else None)
         if isinstance(inactive, str) and inactive in AUTH_REASONS:
             a['auth_status'] = inactive
@@ -622,7 +669,7 @@ def merge_pool_status(accounts: list[dict], status: dict,
             kind = _AUTH_BY_REASON.get(str(p.get(field) or '').strip().lower())
             if kind:
                 a['auth_status'] = kind
-        a['needs_relogin'] = not unavailable and not restricted and a['uid'] in dead
+        a['needs_relogin'] = not unavailable and not restricted and len(owners[uid]) == 1 and uid in dead
         if unavailable:
             a['checkin_supported'] = False
             a['credits'] = None
@@ -634,11 +681,6 @@ def merge_pool_status(accounts: list[dict], status: dict,
             if not a.get('invalid_reason'):
                 a['invalid_reason'] = _RELOGIN_REASON
         if not p:
-            if a['uid'] in conflicts:
-                a['credits'] = None
-                a['invalid_reason_code'] = 'ambiguous_identity'
-                a['invalid_reason'] = '同一账号的版本、企业或启停文件冲突，请核对分组内的重复文件'
-                continue
             # 上游未返回该账号：可能刚添加尚未重载，也可能上游根本没加载成功。
             # 保持其余字段为 None（前端据此单独展示，而不是当成「在线」）。
             a.setdefault('credits', None)
@@ -2521,23 +2563,32 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if val and val != '0' and not _DURATION_RE.match(val):
                 raise ValueError('cost_explore_interval 时长格式有误，应为 30m / 1h；0 = 关停')
             out[key] = val
-        elif section == 'pool' and key.casefold() == 'single_account':
+        elif section == 'pool' and key.casefold() in ('single_account', 'expiring_first'):
             # Go 对 JSON 字段名忽略大小写，不能让别名绕过布尔校验。
-            if key != 'single_account' or not isinstance(raw, bool):
-                raise ValueError('pool.single_account 必须是 true 或 false，请使用小写字段名')
+            if key != key.casefold() or not isinstance(raw, bool):
+                raise ValueError(f'pool.{key.casefold()} 必须是 true 或 false，请使用小写字段名')
             out[key] = raw
         elif section == 'pool' and key == 'cross_realm':
             val = str(raw or '').strip().lower() or 'off'
             if val not in ('off', 'merge', 'cn_first'):
                 raise ValueError('pool.cross_realm 只能是 off、merge 或 cn_first')
             out[key] = val
-        elif section == 'pool' and key == 'expiring_soon':
+        elif section == 'pool' and key.casefold() == 'expiring_soon':
             # 快过期积分窗口（上游 2026-09-14 新增）：选号时优先消耗窗口内到期的
             # 积分。语义与普通时长不同——**空串或 "0" 表示禁用分桶**，不是非法值，
             # 所以不能套上面那条「必须匹配时长格式」的规则（否则用户没法关掉）。
-            val = str(raw or '').strip()
-            if val and val != '0' and not _DURATION_RE.match(val):
-                raise ValueError('expiring_soon 时长格式有误，应为 168h / 1h；留空或 0 = 禁用')
+            if key != 'expiring_soon' or not (isinstance(raw, str) or type(raw) is int and raw == 0):
+                raise ValueError('pool.expiring_soon 需使用小写字段名和时长字符串')
+            val = str(raw).strip()
+            if val and val != '0':
+                match = re.fullmatch(r'([0-9]{1,10})\s*([smhSMH])', val)
+                if not match:
+                    raise ValueError('expiring_soon 时长格式有误，应为 168h / 1h；留空或 0 = 禁用')
+                # Go 的 time.ParseDuration 不接受大写、空格或超过 int64 纳秒的时长。
+                unit = match[2].lower()
+                if int(match[1]) * {'s': 1, 'm': 60, 'h': 3600}[unit] > 9_223_372_036:
+                    raise ValueError('expiring_soon 时长超出上游可用范围')
+                val = match[1] + unit
             out[key] = val
         elif section == 'cooldown' and key == 'credit_exhausted':
             # 积分耗尽冷却（issue #78，我们自己的上游补丁 0004）：空 = 旧行为
@@ -2664,7 +2715,8 @@ def _settings_except_watched(cfg: dict) -> str:
     rest.pop('prompt', None)
     pool = rest.get('pool', {})
     if isinstance(pool, dict):
-        rest['pool'] = {k: v for k, v in pool.items() if k != 'single_account'}
+        rest['pool'] = {k: v for k, v in pool.items() if k != 'single_account'
+                        and not (k == 'expiring_first' and v is False)}
     return json.dumps(rest, sort_keys=True)
 
 
@@ -2705,16 +2757,18 @@ def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) ->
     pool = patch.get('pool', {})
     if not isinstance(pool, dict) or ('pool' in patch and not isinstance(cfg.get('pool', {}), dict)):
         raise ValueError('pool 必须是 JSON 对象')
-    if 'expected_single_account' in patch:
-        expected = patch['expected_single_account']
-        if 'single_account' not in pool or not isinstance(expected, bool):
-            raise ValueError('expected_single_account 必须是与 pool.single_account 一起提交的布尔值')
-        if cfg.get('pool', {}).get('single_account', False) is not expected:
-            raise UpstreamConfigConflict('单账号设置已被其他操作修改，请刷新页面后重试')
-    if 'single_account' in pool:
-        if any(k.casefold() == 'single_account' and k != 'single_account'
-               for k in cfg.get('pool', {})):
-            raise ValueError('上游配置中的 pool.single_account 字段名必须小写，请先检查配置文件')
+    saved_pool = cfg.get('pool', {})
+    for switch, label in (('single_account', '单账号'), ('expiring_first', '临期积分优先')):
+        guard = 'expected_' + switch
+        if guard in patch:
+            expected = patch[guard]
+            if switch not in pool or not isinstance(expected, bool):
+                raise ValueError(f'{guard} 必须是与 pool.{switch} 一起提交的布尔值')
+            if saved_pool.get(switch, False) is not expected:
+                raise UpstreamConfigConflict(f'{label}设置已被其他操作修改，请刷新页面后重试')
+    for field in ('single_account', 'expiring_first', 'expiring_soon'):
+        if field in pool and any(k.casefold() == field and k != field for k in saved_pool):
+            raise ValueError(f'上游配置中的 pool.{field} 字段名必须小写，请先检查配置文件')
     watched = 'single_account' in pool or 'prompt' in patch
     previous = _settings_except_watched(cfg) if watched else None
 

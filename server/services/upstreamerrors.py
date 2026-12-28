@@ -28,9 +28,17 @@ AUTH_REASONS = {
     'auth_rejected': '401 auth rejected',
 }
 ACCOUNT_CHANGED = '请求期间账号凭证已变更，请稍后重试。'
+# 续期暂不可用只用于转发诊断，不纳入账号认证失败的判定。
+GATEWAY_MESSAGES = {
+    **AUTH_MESSAGES,
+    'account_changed': ACCOUNT_CHANGED,
+    'refresh_busy': '上游账号正在续期，请等待续期完成。',
+    'refresh_unavailable': '上游账号续期暂未完成，请检查续期结果和等待时间。',
+}
 POOL_MESSAGES = {
     'cooling': '当前账号正在冷却，请稍后重试。',
     'model_cooling': '当前模型正在冷却，请稍后重试。',
+    'model_missing': '11102: service info not found',
     'credit_exhausted': '当前账号积分已耗尽，请检查余额。',
     'reauth': '上游账号凭证不可用，请在管理端检查登录状态。',
     'paused': '账号已停用或处于保护性暂停，请检查账号状态。',
@@ -48,10 +56,8 @@ def pool_error(status: int, data: object) -> dict | None:
         return None
     source = data['error'] if isinstance(data.get('error'), dict) else data
     code, reason = str(source.get('code') or ''), str(source.get('reason') or '')
-    if code in AUTH_MESSAGES:
-        return {'type': 'api_error', 'code': code, 'message': AUTH_MESSAGES[code]}
-    if code == 'account_changed':
-        return {'type': 'api_error', 'code': code, 'message': ACCOUNT_CHANGED}
+    if code in GATEWAY_MESSAGES:
+        return {'type': 'api_error', 'code': code, 'message': GATEWAY_MESSAGES[code]}
     if code == 'no_healthy_account' and reason in POOL_MESSAGES:
         return {'type': 'api_error', 'code': code, 'reason': reason, 'message': POOL_MESSAGES[reason]}
     return None
@@ -97,7 +103,23 @@ def _bearer_signal(headers) -> str:
                for fields in challenges if fields.get('error') == 'invalid_token'}
     if 'token_revoked' in signals:
         return 'token_revoked'
-    return 'token_expired' if 'token_expired' in signals else ''
+    if 'token_expired' in signals:
+        return 'token_expired'
+    return 'auth_rejected' if signals else ''
+
+
+_HTML_DOCUMENT = re.compile(r'<(?:html|!doctype\s+html)(?:\s+[^<>]*)?>', re.ASCII | re.I)
+
+
+def _html_document(text: str) -> bool:
+    """只认文档开头，忽略代理插在页面前面的注释，不在普通文本或 JSON 中搜标签。"""
+    prefix = text[:4096]
+    while prefix.startswith('<!--'):
+        end = prefix.find('-->', 4)
+        if end < 0:
+            return False
+        prefix = prefix[end + 3:].lstrip()
+    return _HTML_DOCUMENT.match(prefix) is not None
 
 
 def _auth_fields(obj: dict, codes: set[str], messages: list[str]) -> None:
@@ -119,6 +141,9 @@ def auth_signal(status: int, text: str | bytes, headers=None) -> str:
     if isinstance(text, bytes):
         text = text.decode('utf-8', errors='replace')
     text = (text or '').lstrip('\ufeff \t\r\n')
+    # 代理错误页和登录跳转页可回显任意业务码、异常文案，只有明确的凭据挑战头可信。
+    if status in (401, 403) and text.startswith('<') and _html_document(text):
+        return _bearer_signal(headers) or 'auth_gateway_unavailable'
     try:
         obj = json.loads(text)
     except (TypeError, ValueError, RecursionError):
@@ -146,13 +171,8 @@ def auth_signal(status: int, text: str | bytes, headers=None) -> str:
                     codes.add('token_revoked')
     elif status == 200:
         return ''
-    elif not text.startswith(('{', '[')):
-        plain = text[:65536].casefold()
-        if (status == 401 and plain.startswith(('<html', '<!doctype html')) and '<html' in plain
-                and any(marker in plain for marker in ('openresty', 'apisix', 'authorization required'))):
-            # 错误页可包含回显文本，仅信任头中明确的凭据拒绝。
-            return _bearer_signal(headers) or 'auth_gateway_unavailable'
-        messages.append(plain[:2048])
+    elif not text.startswith(('{', '[', '"')):
+        messages.append(text[:2048].casefold())
     message = '\n'.join(messages)
     if ('account_restricted' in codes
             or ('11140' in codes and any(marker in message for marker in (
