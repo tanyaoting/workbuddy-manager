@@ -260,6 +260,26 @@ export interface AuthStartResult {
   };
 }
 
+/** 仅含官方用量汇总。未取全时 credits 是 sampled 条记录的小计。 */
+export interface OfficialUsage {
+  ok: boolean;
+  code: number;
+  day: string;
+  total: number | null;
+  sampled: number;
+  credits: number | null;
+  complete: boolean;
+  cached: boolean;
+}
+
+export interface CheckinStatus {
+  ok: boolean;
+  code: number;
+  message: string;
+  active: boolean | null;
+  today_checked_in: boolean | null;
+}
+
 export const accountApi = {
   proxies: () => get<{routes: string[]; default: string}>('/api/proxies'),
   /** 上游「账号管理接口」（admin.enabled）开关状态；供解禁队列判断能否真的解封。
@@ -278,6 +298,10 @@ export const accountApi = {
   setWeight: (filename: string, weight: number, upstreamId?: number | null) =>
     put<{ok: boolean; weight: number; reload_triggered: boolean}>(
       `/api/accounts/${encodeURIComponent(filename)}/weight` + groupQs(upstreamId), {weight}),
+  setCreditReserve: (file: string, points: number, upstreamId?: number | null, expectedUid?: string) =>
+    put<{ok: boolean; file: string; credit_reserve: number; changed?: boolean; reload_triggered?: boolean}>(
+      `/api/accounts/${encodeURIComponent(file)}/credit-reserve` + groupQs(upstreamId),
+      {credit_reserve: points, expected_uid: expectedUid}),
   /**
    * 设置 / 清除账号级「不参与定时任务」（issue #437）。
    *
@@ -435,6 +459,15 @@ export const accountApi = {
       results: {ok: boolean; file: string; uid?: string; message?: string}[];
       reload_triggered: boolean;
     }>('/api/accounts/batch-delete', {files, upstream_id: upstreamId ?? undefined}),
+  officialUsage: async (file: string, upstreamId: number | null, signal: AbortSignal) =>
+    (await http.get<OfficialUsage>(
+      `/api/accounts/${encodeURIComponent(file)}/official-usage${groupQs(upstreamId)}`, {signal},
+    )).data,
+  /** 管理员按需查询。关闭浮层、切换账号或分组时取消旧请求。 */
+  checkinStatus: async (file: string, upstreamId?: number | null, signal?: AbortSignal) =>
+    (await http.get<CheckinStatus>(
+      `/api/accounts/${encodeURIComponent(file)}/checkin-status${groupQs(upstreamId)}`, {signal},
+    )).data,
   checkin: (file: string, upstreamId?: number | null) =>
     post<{
       ok: boolean;
@@ -506,7 +539,7 @@ export const accountApi = {
   upstreamLogs: (limit = 200) =>
     get<{available: boolean; lines: string[]; total: number}>('/api/upstream/logs', {limit}),
   test: (file: string, upstreamId?: number | null) =>
-    post<{ok: boolean; message: string}>(
+    post<{ok: boolean; message: string; status?: 'credit_reserve'}>(
       `/api/accounts/${encodeURIComponent(file)}/test${groupQs(upstreamId)}`),
   refresh: (file: string, upstreamId?: number | null) =>
     post<{ok: boolean; message: string}>(
@@ -525,17 +558,19 @@ export const accountApi = {
   /** 桌面端登录态状态：是否挂载/可写、当前登录 uid、是否可切回。 */
   desktopStatus: () =>
     get<{ok: boolean; mounted: boolean; writable: boolean; auth_dir: string;
+         configured?: boolean; deployment?: 'docker' | 'native' | 'windows';
          hint: string; products: Record<'cn' | 'global', {
+           mounted?: boolean; writable?: boolean; invalid?: boolean;
            current_uid: string; current_nickname: string;
            can_restore: boolean; restore_uid: string; restore_nickname: string;
          }>}>('/api/desktop-status'),
   /** 把桌面端切回切换前的原账号。 */
   restoreDesktop: (file: string, product: 'cn' | 'global',
-                   upstreamId?: number | null) =>
+                   upstreamId?: number | null, currentUid?: string) =>
     post<{ok: boolean; message: string; uid: string; product: string;
           reload_triggered: boolean}>(
       `/api/accounts/${encodeURIComponent(file)}/switch-desktop/restore${groupQs(upstreamId)}`,
-      {product}),
+      {product, current_uid: currentUid}),
   /** 账号 × 模型主动探测（issue #270）：files 为账号文件名，models 为模型 id。 */
   probeModels: (files: string[], models: string[], upstreamId?: number | null) =>
     post<ProbeModelsResponse>(`/api/accounts/probe-models${groupQs(upstreamId)}`,
@@ -576,9 +611,12 @@ export const accountApi = {
   keepTaskScheduler: (keep: 'upstream' | 'panel') =>
     put<TaskSchedulerApply>('/api/accounts/task-scheduler', {keep}),
   /** 立即执行一次某个每日任务（不等定时） */
-  runDailyTask: (task: DailyTask) =>
-    post<{ok: boolean; message: string; task: string; plan: DailyPlan}>(
-      '/api/accounts/daily-plan/run', {task}),
+  runDailyTask: async (...args: [task: Exclude<DailyTask, 'full'>] | [task: 'full', confirm: true]) => {
+    const [task, confirm] = args;
+    if (task === 'full' && confirm !== true) throw new Error(t('accounts.dailyFullWarn'));
+    return post<{ok: boolean; message: string; task: string; plan: DailyPlan}>(
+      '/api/accounts/daily-plan/run', task === 'full' ? {task, confirm} : {task});
+  },
   /** 强制清除账号级冷却、熔断/降权与模型级限流（会重启一次上游）。 */
   clearCooling: (file: string, upstreamId?: number | null) =>
     post<{ok: boolean; message: string; uid?: string; backup?: string}>(
@@ -719,6 +757,7 @@ export type UpstreamWrite = {
    * 添号 / 移动账号；空串 = 该分组只用于密钥转发。
    */
   auth_dir?: string;
+  local_single_account?: boolean;
   /** 该分组上游实例的容器名（可选）：「重启该分组」按它 docker restart。 */
   container?: string;
 };

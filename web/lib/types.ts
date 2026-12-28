@@ -20,6 +20,10 @@ export interface Account {
    * 写在上游 auth 文件顶层 `weight` 里 —— 上游刷新 token 时会保留它。
    */
   weight?: number;
+  /** 仅该账号的转发余额下限。未配置或 0 时沿用全池策略。 */
+  credit_reserve?: number;
+  /** 上游已加载的值。旧上游或未入池的账号可能没有这项。 */
+  active_credit_reserve?: number;
   /**
    * 账号级「不参与定时任务」（issue #437）：写在上游 auth 文件顶层 `skip_tasks`。
    *
@@ -45,10 +49,14 @@ export interface Account {
   /** 来自 workbuddy2api /status 的运行时字段，可能为空 */
   healthy?: boolean | null;
   disabled?: boolean | null;
-  /** 被上游禁用时的原因（如 11140 request illegal 需重新登录）；空串表示未给出 */
+  /** 来自上游的停用原因。手动停用、凭证失效和政策限制分别处理。 */
   disabled_reason?: string | null;
+  auth_status?: 'token_revoked' | 'token_expired' | 'account_restricted' | 'session_dead' | 'auth_rejected' | null;
+  /** 本次查询受限。独立于账号池的禁用状态。 */
+  creditRestricted?: boolean;
   in_flight?: number | null;
   cooling?: boolean | null;
+  cool_reason?: string | null;
   /** 冷却剩余秒数（上游权威值：可能是上游明说的重置时刻，也可能是有界退避）；null = 未在冷却 */
   cool_remaining_sec?: number | null;
   /**
@@ -112,7 +120,9 @@ export interface Account {
   /** 已知上游不会加载该文件时的原因（空 = 未发现明显问题） */
   invalid_reason?: string;
   /** panel_disabled 仅表示改名停用导致未入池，不是登录态失效。 */
-  invalid_reason_code?: 'panel_disabled';
+  invalid_reason_code?: 'panel_disabled' | 'realm_unavailable';
+  /** 账号所属版本在上游关闭或不可路由，独立于手动停用和认证状态。 */
+  realm_unavailable?: boolean;
   /**
    * 积分查询或刷新令牌连续收到明确的认证拒绝（issue #490）。
    *
@@ -278,8 +288,19 @@ export interface PoolCounts {
   in_flight_full: number;
 }
 
+/** 工作中的单账号接单状态，由上游按版本返回，uid 只含短标识。 */
+export interface SingleAccountSlot {
+  uid?: string;
+  state: 'idle' | 'ready' | 'busy' | 'cooling' | 'reauth' | 'paused' | 'unavailable';
+  reason?: 'cooling' | 'model_cooling' | 'credit_exhausted' | 'reauth' | 'paused' | 'restricted' | 'busy' | 'empty' | 'upstream_unreachable' | 'unavailable';
+  until?: string;
+}
+
 export interface UpstreamStatus {
   connected: boolean;
+  /** 仅配套上游提供。加载失败时本轮保留上一份规则。 */
+  prompt_reload?: boolean;
+  prompt_reload_error?: boolean;
   accounts?: Record<string, unknown>[];
   cooling?: number;
   disabled?: number;
@@ -293,6 +314,12 @@ export interface UpstreamStatus {
    * 注意 healthy 是**汇总层**字段，账号明细里没有它（曾因此在界面上恒显示 0）。
    */
   realm_totals?: Record<string, PoolCounts>;
+  /** 旧上游不返回此字段。运行值可能暂时与配置文件中的 pool.single_account 不同。 */
+  single_account?: {
+    enabled: boolean;
+    cn: SingleAccountSlot;
+    global: SingleAccountSlot;
+  };
   redis_mode?: string;
   sticky_sessions?: number;
   error?: string;
@@ -556,6 +583,10 @@ export interface UpstreamEndpoint {
    * 空串 = 该分组只用于密钥转发，不管账号。默认分组 = 部署时的 WB_AUTH_DIR。
    */
   auth_dir: string;
+  /** 与默认组共用地址，由面板直接调度独立目录中的账号。 */
+  local_group_pool?: boolean;
+  /** 仅适用于本地独立分组。默认组由配套上游配置。 */
+  local_single_account?: boolean;
   /**
    * 该分组上游实例的容器名（可选）：面板「重启该分组」按它 docker restart。
    * 空串 = 不能从面板重启（账号文件的增删改由上游热加载自动收录）。
@@ -1051,8 +1082,8 @@ export interface StatsRealtime {
   per_account_limit?: number;
   /** 国际版账号的单账号在途上限（`pool.max_in_flight_global`，不是全池上限） */
   per_account_limit_global?: number;
-  /** 全池同时在途上限 = 各账号按 realm 取上限后求和 */
-  /** 总在途上限；`null` = 不限（上游 `pool.max_in_flight` 为 0）。缺失 = 上游不可达。 */
+  /** 总在途上限按版本和账号合计。开启单账号接单时，每个有账号的版本只计一个账号的上限。
+   * `null` 表示不限，缺失表示上游不可达。 */
   capacity?: number | null;
   full_accounts?: number;
   healthy?: number;
@@ -1200,6 +1231,9 @@ export interface UpstreamConfig {
   features?: Record<string, unknown>;
   session_sticky?: Record<string, unknown>;
   prompt?: Record<string, unknown>;
+  /** 仅会话管理员可读。保存时附上开始编辑时的版本，避免整组覆盖他人修改。 */
+  prompt_revision?: string;
+  prompt_invalid?: boolean;
   server?: Record<string, unknown>;
   upstream?: Record<string, unknown>;
   /** 国际版（workbuddy.ai）路由：enabled / chat_base / billing_base */
@@ -1225,6 +1259,7 @@ export interface CreditExpiry {
 
 /** 积分查询来源：实时查询 or 命中 60 秒缓存 */
 export interface CreditsMeta {
+  auth_status?: 'account_restricted' | null;
   cached: boolean;
   cache_age: number | null;
   message?: string;
@@ -1326,7 +1361,7 @@ export interface TaskRunStatus {
 
 
 /** 账号 × 模型探测的单条结果（issue #270） */
-export type ProbeStatus = 'ok' | 'rate' | 'credit' | 'auth' | 'no_model' | 'error';
+export type ProbeStatus = 'ok' | 'rate' | 'credit' | 'credit_reserve' | 'auth' | 'no_model' | 'error';
 
 export interface ProbeModelResult {
   /** 探测成功且已同步网关（解除该模型 11102 误标）；上游没开管理接口时缺省 */
