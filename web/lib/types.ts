@@ -30,10 +30,7 @@ export interface Account {
   /**
    * 账号级「不参与定时任务」（issue #437）：写在上游 auth 文件顶层 `skip_tasks`。
    *
-   * true = 账号**仍在号池里、照常参与转发**，但上游调度器的签到 / 保活 / 旅行 /
-   * 活跃 / 开学季 / 夜猫子等任务逐号跳过它。与「临时停用」不同：后者会把账号
-   * 摘出池子、连转发一起停掉。企业账号不支持签到（400/10001），用这个开关既
-   * 不退池、也不再让任务白打上游。
+   * true = 自动签到和成长活动跳过该账号，不更改其转发和令牌续期设置。
    */
   skip_tasks?: boolean;
   /** 该令牌签发的总时长（秒）；后端从 JWT 解出，解不出为 null */
@@ -324,6 +321,8 @@ export interface UpstreamStatus {
     cn: SingleAccountSlot;
     global: SingleAccountSlot;
   };
+  /** 每版已固定的接单账号数，包含等待恢复的名额。limit 是保留的配置值。 */
+  active_accounts?: {limit: number; cn: number; global: number};
   redis_mode?: string;
   sticky_sessions?: number;
   error?: string;
@@ -807,6 +806,8 @@ export interface CreatedApiToken extends ApiToken {
 export interface RequestLog {
   id: number;
   ts: number;
+  /** 请求发生时日志记录的版本。旧接口未返回时不拿当前页面版本补填。 */
+  realm?: 'cn' | 'global';
   key_id: number | null;
   key_name: string | null;
   ip: string;

@@ -262,8 +262,7 @@ def set_account_skip_tasks(filename: str = '', enabled: bool = True,
     """设置 / 清除账号级「不参与定时任务」开关（issue #437）。
 
     写入上游 auth 文件顶层 `skip_tasks`（JSON bool）。语义：
-      · true  = 账号仍在号池里照常参与转发，但上游 scheduler 的签到 / 保活 /
-                旅行 / 活跃 / 开学季 / 夜猫子等任务逐号跳过它；
+      · true  = 自动签到和成长活动跳过该账号，不更改转发和令牌续期设置；
       · false = 删除该键（缺省 = 参与，与老文件逐字一致）。
 
     为什么写上游文件而不是本端库：任务挑选发生在上游进程里，它读的是 auth 文件；
@@ -531,9 +530,8 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 钳制与默认值只在选号时生效（上游 auth.PickWeight）。
                 'weight': _weight_of(raw),
                 'credit_reserve': credit_reserve,
-                # 账号级「只转发、不跑定时任务」（issue #437）：写在上游 auth 文件
-                # 顶层 skip_tasks。上游 scheduler 的签到/保活/旅行/活跃/开学季/夜猫
-                # 等任务逐号跳过它，但**号池选号不看这个字段**——转发照常。
+                # 账号级 skip_tasks（#437）只跳过自动签到和成长活动，
+                # 不改变账号是否参与转发，也不会关闭令牌续期。
                 # 只认 JSON true：字符串/数字等非法值不算开启（上游 Parse 也不会认）。
                 'skip_tasks': raw.get('skip_tasks') is True,
                 # 该账号是否支持签到：CN 与 global 个人账号都支持（国际版每日签到见
@@ -559,6 +557,21 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
             row['credit_reserve_conflict'] = True
             row['invalid_reason'] = CREDIT_RESERVE_CONFLICT
     return out
+
+
+class LocalPoolAccount(dict):
+    """本地固定接单只向选中的文件合并状态。来源留在进程内，不写入 /status 响应。"""
+    __slots__ = ('_source',)
+
+    def __init__(self, row: dict, acct: dict):
+        super().__init__(row)
+        self._source = (acct['file'], acct.get('enterprise_id') or '')
+
+    def matches(self, acct: dict) -> bool:
+        # 兼容只按 UID 查询认证原因的调用。文件列表一定带 file，企业标识按加载时规范化。
+        filename, enterprise = self._source
+        return (('file' not in acct or acct['file'] == filename)
+                and ('enterprise_id' not in acct or str(acct['enterprise_id'] or '').strip() == enterprise))
 
 
 def merge_pool_status(accounts: list[dict], status: dict,
@@ -611,6 +624,7 @@ def merge_pool_status(accounts: list[dict], status: dict,
         if not p and len(versions) == 1 and len(owners[uid]) == 1:
             p = versions.get('')
         if (uid in conflicts or (versions and not p)
+                or (isinstance(p, LocalPoolAccount) and not p.matches(a))
                 or (p and 'enterprise_id' in p
                     and str(p.get('enterprise_id') or '') != str(a.get('enterprise_id') or ''))):
             a.update(in_pool=False, needs_relogin=False, checkin_supported=False, credits=None,
@@ -913,6 +927,24 @@ def _auth_headers(api_key: str | None = None) -> dict:
     return {'Authorization': f'Bearer {key}'} if key else {}
 
 
+def _valid_active_count(value: object) -> bool:
+    # Go 读取整数，不接受布尔、浮点数或字符串。
+    return type(value) is int and 0 <= value <= 100
+
+
+def active_account_state(status: dict) -> dict[str, int] | None:
+    """只读运行中的上游。旧版本、残缺状态都不代表上限已生效。"""
+    state = status.get('active_accounts')
+    fields = ('limit', 'cn', 'global')
+    if not isinstance(state, dict) or not all(_valid_active_count(state.get(k)) for k in fields):
+        return None
+    single = status.get('single_account')
+    ceiling = 1 if isinstance(single, dict) and single.get('enabled') is True else state['limit']
+    if state['cn'] > ceiling or state['global'] > ceiling:
+        return None
+    return {k: state[k] for k in fields}
+
+
 async def get_status(*, base_url: str | None = None, api_key: str | None = None) -> dict:
     """上游 /status。base_url / api_key 非空时查**指定分组**的实例（多分组）。"""
     # 连接超时短一些：上游未运行时快速失败，避免拖慢管理端页面
@@ -924,6 +956,12 @@ async def get_status(*, base_url: str | None = None, api_key: str | None = None)
             return {'connected': False, 'error': f'上游返回 {resp.status_code}'}
         data = resp.json()
         data['connected'] = True
+        if 'active_accounts' in data:
+            active = active_account_state(data)
+            if active is None:
+                del data['active_accounts']
+            else:
+                data['active_accounts'] = active
         return data
     except Exception as exc:  # noqa: BLE001
         return {'connected': False, 'error': _err_text(exc)}
@@ -1063,7 +1101,7 @@ async def set_manual_disabled(uid: str, disabled: bool, reason: str = '',
         base_url=base_url, api_key=api_key, report_rejection=report_rejection)
     if not ok:
         return False, msg, code
-    return True, ('已通过上游状态位停用（签到与保活照常执行）' if disabled
+    return True, ('已暂停转发。上游任务按原设置执行，面板定时和批量签到跳过此账号' if disabled
                   else '已通过上游状态位启用'), 'ok'
 
 
@@ -2201,7 +2239,7 @@ def _journal_lines(limit: int, timestamps: bool) -> list[str]:
 # auth_dir、state_file 等）一律不下发：它们是凭据或部署路径，界面不使用。
 #
 # `admin` 段：上游的运维管理端点开关（`admin.enabled`，默认 false），
-# 面板的「临时停用」优先走它——它只摘对话流量，签到与保活照常。
+# 上游状态位暂停对话转发。面板自动、批量签到会另行排除该账号。
 # 必须可由界面开启：否则用户只能手改上游 config.json，而这条路的收益
 # （保留签到与保活）正需要一个「顺手就能开」的入口，否则没人会去开。
 _EDITABLE_SECTIONS = ('schedule', 'pool', 'cooldown', 'features',
@@ -2568,6 +2606,10 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if key != key.casefold() or not isinstance(raw, bool):
                 raise ValueError(f'pool.{key.casefold()} 必须是 true 或 false，请使用小写字段名')
             out[key] = raw
+        elif section == 'pool' and key.casefold() == 'active_account_limit':
+            if key != 'active_account_limit' or not _valid_active_count(raw):
+                raise ValueError('pool.active_account_limit 必须是 0 到 100 的整数，请使用小写字段名')
+            out[key] = raw
         elif section == 'pool' and key == 'cross_realm':
             val = str(raw or '').strip().lower() or 'off'
             if val not in ('off', 'merge', 'cn_first'):
@@ -2715,7 +2757,7 @@ def _settings_except_watched(cfg: dict) -> str:
     rest.pop('prompt', None)
     pool = rest.get('pool', {})
     if isinstance(pool, dict):
-        rest['pool'] = {k: v for k, v in pool.items() if k != 'single_account'
+        rest['pool'] = {k: v for k, v in pool.items() if k not in ('single_account', 'active_account_limit')
                         and not (k == 'expiring_first' and v is False)}
     return json.dumps(rest, sort_keys=True)
 
@@ -2757,7 +2799,22 @@ def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) ->
     pool = patch.get('pool', {})
     if not isinstance(pool, dict) or ('pool' in patch and not isinstance(cfg.get('pool', {}), dict)):
         raise ValueError('pool 必须是 JSON 对象')
+    if any(k != k.casefold() and k.casefold() in ('pool', 'expected_active_account_limit') for k in patch):
+        raise ValueError('请使用小写的 pool 和 expected_active_account_limit 字段名')
     saved_pool = cfg.get('pool', {})
+    # 重新序列化会把重复的键合并，不能在修改其他字段时顺带改写接单上限。
+    if ((isinstance(cfg, _DuplicateKeys) and 'pool' in cfg.duplicates)
+            or (isinstance(saved_pool, _DuplicateKeys) and 'active_account_limit' in saved_pool.duplicates)):
+        raise ValueError('上游配置中的 pool 或 active_account_limit 重复，请先检查配置文件')
+    if 'active_account_limit' in pool and any(k != 'pool' and k.casefold() == 'pool' for k in cfg):
+        raise ValueError('上游配置中的 pool 字段名必须小写，请先检查配置文件')
+    if 'expected_active_account_limit' in patch:
+        expected = patch['expected_active_account_limit']
+        if 'active_account_limit' not in pool or not _valid_active_count(expected):
+            raise ValueError('expected_active_account_limit 必须与 pool.active_account_limit 一起提交，且为 0 到 100 的整数')
+        actual = saved_pool.get('active_account_limit', 0)
+        if not _valid_active_count(actual) or actual != expected:
+            raise UpstreamConfigConflict('固定接单人数已被其他操作修改，请刷新页面后重试')
     for switch, label in (('single_account', '单账号'), ('expiring_first', '临期积分优先')):
         guard = 'expected_' + switch
         if guard in patch:
@@ -2766,10 +2823,10 @@ def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) ->
                 raise ValueError(f'{guard} 必须是与 pool.{switch} 一起提交的布尔值')
             if saved_pool.get(switch, False) is not expected:
                 raise UpstreamConfigConflict(f'{label}设置已被其他操作修改，请刷新页面后重试')
-    for field in ('single_account', 'expiring_first', 'expiring_soon'):
+    for field in ('single_account', 'active_account_limit', 'expiring_first', 'expiring_soon'):
         if field in pool and any(k.casefold() == field and k != field for k in saved_pool):
             raise ValueError(f'上游配置中的 pool.{field} 字段名必须小写，请先检查配置文件')
-    watched = 'single_account' in pool or 'prompt' in patch
+    watched = 'single_account' in pool or 'active_account_limit' in pool or 'prompt' in patch
     previous = _settings_except_watched(cfg) if watched else None
 
     for field in _EDITABLE_SECTIONS:
@@ -2858,6 +2915,10 @@ def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) ->
     if (include_model_prompts and 'prompt' in patch
             and result.get('prompt_revision') != _prompt_revision(cfg['prompt'])):
         raise UpstreamConfigConflict('未能确认本次提示词已保存，请刷新页面后重新核对')
+    if 'active_account_limit' in pool:
+        actual = result.get('pool', {}).get('active_account_limit')
+        if not _valid_active_count(actual) or actual != pool['active_account_limit']:
+            raise UpstreamConfigConflict('未能确认本次固定接单人数已保存，请刷新页面后重新核对')
     if watched and previous == _settings_except_watched(cfg):
         result['_watched_only'] = True
     return result
