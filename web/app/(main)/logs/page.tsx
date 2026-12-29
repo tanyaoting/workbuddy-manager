@@ -848,9 +848,11 @@ export default function LogsPage() {
               {diagnosis && (
                 <aside className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 leading-relaxed text-amber-900 dark:text-amber-100">
                   <div className="min-w-0 flex-1 basis-56 break-words">
-                    <h3 className="flex items-center gap-1.5 font-medium">
+                    <h3 className="flex flex-wrap items-center gap-1.5 font-medium">
                       <TriangleAlert aria-hidden="true" className="size-4 shrink-0" />
-                      HTTP {detail.status}
+                      {diagnosis.openingStatus
+                        ? t('logs.streamFailure', {http: diagnosis.openingStatus, status: detail.status})
+                        : `HTTP ${detail.status}`}
                       {diagnosis.hint && <span>{t('logs.troubleshooting')}</span>}
                     </h3>
                     {diagnosis.hint && <p className="mt-1">{t(diagnosis.hint)}</p>}
@@ -868,6 +870,18 @@ export default function LogsPage() {
                     showLabel
                     className="h-auto min-h-9 max-w-full whitespace-normal rounded-full py-1.5 text-xs text-foreground"
                   />
+                  {/* 剪贴板被浏览器拒绝时也能手动选择脱敏信息，不必复制下面的错误原文。 */}
+                  <details className="min-w-0 basis-full">
+                    <summary className="cursor-pointer">{t('logs.viewDiagnosis')}</summary>
+                    <textarea
+                      aria-label={t('logs.viewDiagnosis')}
+                      data-vaul-no-drag
+                      readOnly
+                      rows={8}
+                      value={diagnosis.summary}
+                      className="mt-2 w-full resize-y select-text rounded-md border bg-background p-2 font-mono text-xs text-foreground"
+                    />
+                  </details>
                 </aside>
               )}
               {([
